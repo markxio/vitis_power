@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <glob.h>
@@ -126,6 +127,174 @@ double sampleUntilStopped(StopFn stop, ReadFn readPower, std::chrono::microsecon
 
 } // namespace detail
 
+
+// ---------------------------------------------------------------------------------------
+// Several rails at once: total card power, the FPGA core supply (VCCINT, the programmable
+// logic), other rails and temperatures, sampled together. Which ones a card exposes varies
+// with card, firmware and driver: optional channels are only used if their sensor files
+// exist and read, so check Sensors::names().
+// ---------------------------------------------------------------------------------------
+
+// One measured quantity: value = scale * sum over terms of (term scale * product of the
+// term's files). Power from a voltage (mV) and a current (mA) file: one term {vol, curr},
+// scale 1e-6 (W).
+struct Channel {
+    std::string name;                           // e.g. card_w, vccint_w, fpga_temp_c
+    std::vector<std::vector<std::string>> terms;
+    double scale;
+    std::vector<double> term_scales = {};       // per term (default 1)
+};
+
+class Sensors {
+    public:
+        std::string dir;
+        std::vector<Channel> channels;
+
+        std::vector<std::string> names() const {
+            std::vector<std::string> n;
+            for (const Channel &c : channels) n.push_back(c.name);
+            return n;
+        }
+
+        // Index of a channel, or -1 if the card does not provide it
+        int index(const std::string &name) const {
+            for (size_t i = 0; i < channels.size(); i++)
+                if (channels[i].name == name) return (int)i;
+            return -1;
+        }
+
+        // One reading of every channel; NaN for a channel whose files fail to read
+        std::vector<double> read() const {
+            std::vector<double> v;
+            for (const Channel &c : channels) v.push_back(value(c));
+            return v;
+        }
+
+        // Adds `c` if all its files read now. A required channel that does not read throws.
+        void add(const Channel &c, bool required) {
+            if (!std::isnan(value(c))) { channels.push_back(c); return; }
+            if (required) throw std::runtime_error("vitis_power: cannot read " + c.name + " in " + dir);
+        }
+
+        // Extra channels from VITIS_POWER_EXTRA, e.g. "vcc1v2_w=xmc_1v2_vol*xmc_1v2_curr*1e-6;x=file"
+        // (files relative to the sensor directory; terms joined with '+', factors with '*',
+        // an optional numeric factor is a scale). Channels that do not read are skipped.
+        void addFromEnv() {
+            const char *env = std::getenv("VITIS_POWER_EXTRA");
+            if (!env) return;
+            std::stringstream all(env);
+            std::string item;
+            while (std::getline(all, item, ';')) {
+                size_t eq = item.find('=');
+                if (eq == std::string::npos) continue;
+                Channel c{item.substr(0, eq), {}, 1.0};
+                std::stringstream terms(item.substr(eq + 1));
+                std::string term;
+                while (std::getline(terms, term, '+')) {
+                    std::vector<std::string> files;
+                    double term_scale = 1.0;
+                    std::stringstream factors(term);
+                    std::string f;
+                    while (std::getline(factors, f, '*')) {
+                        char *end = nullptr;
+                        double num = std::strtod(f.c_str(), &end);
+                        if (end && *end == '\0' && !f.empty()) term_scale *= num;
+                        else files.push_back(f);
+                    }
+                    c.terms.push_back(files);
+                    c.term_scales.push_back(term_scale);
+                }
+                add(c, false);
+            }
+        }
+
+    private:
+        double value(const Channel &c) const {
+            double sum = 0.0;
+            for (size_t t = 0; t < c.terms.size(); t++) {
+                double prod = t < c.term_scales.size() ? c.term_scales[t] : 1.0;
+                for (const std::string &f : c.terms[t]) {
+                    std::ifstream in(dir + f);
+                    double x;
+                    if (!in || !(in >> x)) return NAN;
+                    prod *= x;
+                }
+                sum += prod;
+            }
+            return c.scale * sum;
+        }
+};
+
+// Samples of every channel of a Sensors over one measurement
+struct Profile {
+    std::vector<std::string> names;
+    std::vector<double> time_s;
+    std::vector<std::vector<double>> values;    // values[sample][channel]
+
+    int index(const std::string &name) const {
+        for (size_t i = 0; i < names.size(); i++)
+            if (names[i] == name) return (int)i;
+        return -1;
+    }
+    // Mean over the samples that read (NaN if the channel is absent or never read)
+    double mean(const std::string &name) const {
+        int i = index(name);
+        double sum = 0.0;
+        size_t n = 0;
+        if (i >= 0)
+            for (const auto &v : values)
+                if (!std::isnan(v[i])) { sum += v[i]; n++; }
+        return n ? sum / n : NAN;
+    }
+    double first(const std::string &name) const {
+        int i = index(name);
+        return i < 0 || values.empty() ? NAN : values.front()[i];
+    }
+    double last(const std::string &name) const {
+        int i = index(name);
+        return i < 0 || values.empty() ? NAN : values.back()[i];
+    }
+};
+
+// Samples every channel every `interval` until `stop` is true (at least one sample)
+inline Profile measure(const Sensors &sensors, const std::atomic<bool> &stop,
+                       std::chrono::microseconds interval = DEFAULT_SAMPLE_INTERVAL) {
+    Profile p;
+    p.names = sensors.names();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (true) {
+        p.time_s.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        p.values.push_back(sensors.read());
+        if (stop.load()) break;
+        std::this_thread::sleep_for(interval);
+    }
+    return p;
+}
+
+// Writes a profile as CSV (time_s,<channels...>); with a label, a first column `phase`
+// holds it, and `append` adds to an existing file without a second header.
+inline void writeProfile(const std::string &filename, const Profile &p,
+                         const std::string &label = "", bool append = false) {
+    std::ifstream exists(filename);
+    bool header = !(append && exists.good());
+    exists.close();
+    std::ofstream out(filename, append ? std::ios::app : std::ios::trunc);
+    if (!out) { std::cerr << "vitis_power: cannot write " << filename << "\n"; return; }
+    if (header) {
+        if (!label.empty()) out << "phase,";
+        out << "time_s";
+        for (const auto &n : p.names) out << "," << n;
+        out << "\n";
+    }
+    out << std::setprecision(10);
+    for (size_t s = 0; s < p.values.size(); s++) {
+        if (!label.empty()) out << label << ",";
+        out << p.time_s[s];
+        for (double v : p.values[s]) out << "," << v;
+        out << "\n";
+    }
+}
+
 class U280 {
     public:
         // sysfs directory with the xmc_* sensor files, e.g.
@@ -141,6 +310,25 @@ class U280 {
             double pex = detail::readValue(dir + "xmc_12v_pex_vol") / 1000 * detail::readValue(dir + "xmc_12v_pex_curr") / 1000;
             double aux = detail::readValue(dir + "xmc_12v_aux_vol") / 1000 * detail::readValue(dir + "xmc_12v_aux_curr") / 1000;
             return pex + aux;
+        }
+
+        // All rails this card exposes (XMC sysfs: voltages in mV, currents in mA, temps in C):
+        //   card_w       12V PCIe slot + 12V aux (required; the same as readPower)
+        //   pex_3v3_w    3.3V PCIe slot rail
+        //   vccint_w     FPGA core supply VCCINT: the programmable logic
+        //   fpga_temp_c  FPGA die temperature
+        //   hbm_temp_c   HBM temperature
+        // plus any channels in VITIS_POWER_EXTRA.
+        static Sensors sensors() {
+            Sensors s;
+            s.dir = sensorDir();
+            s.add({"card_w", {{"xmc_12v_pex_vol", "xmc_12v_pex_curr"}, {"xmc_12v_aux_vol", "xmc_12v_aux_curr"}}, 1e-6}, true);
+            s.add({"pex_3v3_w", {{"xmc_3v3_pex_vol", "xmc_3v3_pex_curr"}}, 1e-6}, false);
+            s.add({"vccint_w", {{"xmc_vccint_vol", "xmc_vccint_curr"}}, 1e-6}, false);
+            s.add({"fpga_temp_c", {{"xmc_fpga_temp"}}, 1.0}, false);
+            s.add({"hbm_temp_c", {{"xmc_hbm_temp"}}, 1.0}, false);
+            s.addFromEnv();
+            return s;
         }
 
         // Samples card power until `stop` becomes true and returns the mean in W.
@@ -182,6 +370,22 @@ class VCK5000 {
             double aux_0 = detail::readValue(dir + "in3_input") / 1000 * detail::readValue(dir + "curr2_input") / 1000;
             double aux_1 = detail::readValue(dir + "in4_input") / 1000 * detail::readValue(dir + "curr3_input") / 1000;
             return pex + aux_0 + aux_1;
+        }
+
+        // All rails this card exposes (hwmon: mV, mA, milli-C):
+        //   card_w         12V PCIe slot + 12V aux 0 + 12V aux 1 (required; as readPower)
+        //   vccint_w       FPGA core supply VCCINT (in5_input x curr4_input)
+        //   hwmon_temp1_c  temp1_input (check its label in temp1_label)
+        // plus any channels in VITIS_POWER_EXTRA. Verify the mapping with
+        // `xbutil examine -d <bdf> -r electrical`.
+        static Sensors sensors() {
+            Sensors s;
+            s.dir = sensorDir();
+            s.add({"card_w", {{"in0_input", "curr1_input"}, {"in3_input", "curr2_input"}, {"in4_input", "curr3_input"}}, 1e-6}, true);
+            s.add({"vccint_w", {{"in5_input", "curr4_input"}}, 1e-6}, false);
+            s.add({"hwmon_temp1_c", {{"temp1_input"}}, 1e-3}, false);
+            s.addFromEnv();
+            return s;
         }
 
         static double measureFpgaPower(std::atomic<bool> &stop, bool isWriteToFile = false,

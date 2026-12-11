@@ -1,6 +1,6 @@
 # Measuring power draw for Xilinx devices
 
-Header-only library that samples the total card power of an AMD Xilinx Alveo U280 or VCK5000 from sysfs while a kernel runs.
+Header-only library that samples the power of an AMD Xilinx Alveo U280 or VCK5000 from sysfs while a kernel runs: total card power, and where the card exposes them, the FPGA core supply (programmable logic) and temperatures.
 
 - `#include "vitis-power.hpp"` (C++17)
 - Sample power on a separate thread until a `std::atomic<bool>` stop flag is set (see Host code below)
@@ -34,6 +34,48 @@ printf("Avg Card Power: %f W\n", cardPowerAvgInWatt);
 Stop the measurement only after the kernels have *completed*: `enqueueTask()` returns immediately.
 
 The older `measureFpgaPower(bool &stop, ...)` overload still exists but is deprecated. If you use it, write the flag with `__atomic_store_n(&flag, true, __ATOMIC_SEQ_CST)`.
+
+## Several rails: card total, programmable logic, temperatures
+
+`measureFpgaPower` returns total card power only. To separate the FPGA's programmable logic
+from the rest of the card, and to watch temperature (leakage rises with it), sample all rails
+together:
+
+```cpp
+vitis_power::Sensors sensors = vitis_power::U280::sensors();   // or VCK5000::sensors()
+// sensors.names(): e.g. card_w vccint_w fpga_temp_c ...  (only the rails that read)
+
+std::atomic<bool> stop{false};
+vitis_power::Profile profile;
+std::thread t([&] { profile = vitis_power::measure(sensors, stop); });
+execute_on_device(...); wait_for_kernels(...);
+stop = true;
+t.join();
+
+double card   = profile.mean("card_w");      // NaN if the card has no such rail
+double pl     = profile.mean("vccint_w");
+double t_end  = profile.last("fpga_temp_c");
+vitis_power::writeProfile("trace.csv", profile, "bench");          // phase,time_s,<channels>
+```
+
+| Channel | U280 (XMC sysfs) | VCK5000 (hwmon) |
+|---|---|---|
+| `card_w` (required) | 12V PCIe + 12V aux | 12V PCIe + 12V aux 0 + 12V aux 1 |
+| `vccint_w` | `xmc_vccint_vol` × `xmc_vccint_curr` | `in5_input` × `curr4_input` |
+| `pex_3v3_w` | `xmc_3v3_pex_vol` × `xmc_3v3_pex_curr` | |
+| `fpga_temp_c` | `xmc_fpga_temp` | |
+| `hbm_temp_c` | `xmc_hbm_temp` | |
+| `hwmon_temp1_c` | | `temp1_input` / 1000 |
+
+`vccint_w` is the FPGA core supply (VCCINT): the programmable logic without HBM, transceivers
+or the board. `card_w` keeps its old definition (12V inputs only), so results stay comparable.
+Optional channels are used only if their files read when `sensors()` is called; whether a
+rail is exposed (and reads non-zero) depends on card, firmware and driver, so check
+`sensors.names()` and compare with `xbutil examine -d <bdf> -r electrical`.
+
+Other rails can be added without code changes, with paths relative to the sensor directory:
+`VITIS_POWER_EXTRA="name_w=vol_file*curr_file*1e-6;other=file"` (terms joined with `+`,
+factors with `*`, a number is a scale).
 
 ## Finding the sensors
 
